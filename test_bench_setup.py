@@ -15,9 +15,48 @@ import shutil
 import sys
 import time
 import logging
-from pathlib import Path
+import stat
+from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
 from typing import Optional
+
+# Refuse archives that expand beyond this, to stop a zip bomb filling the disk.
+MAX_EXTRACTED_BYTES = 4 * 1024 ** 3
+
+
+def validate_project_name(destination_path: str, project_name: str) -> str:
+    """Return the project folder path, or raise ValueError if the name would
+    escape the destination (absolute path, '..', or a path separator)."""
+    if (os.path.isabs(project_name) or project_name in ('.', '..')
+            or any(sep in project_name for sep in ('/', '\\')) or ':' in project_name):
+        raise ValueError(f"Project name must be a single folder name: {project_name!r}")
+    base = Path(destination_path).resolve()
+    target = (base / project_name).resolve()
+    if target.parent != base:
+        raise ValueError(f"Project folder would be outside {base}: {target}")
+    return str(target)
+
+
+def check_zip_members(zip_file: ZipFile, destination: str) -> None:
+    """Raise ValueError unless every member stays inside destination, is not a
+    symlink, does not overwrite an existing file, and the total size is sane."""
+    base = Path(destination).resolve()
+    total = 0
+    for info in zip_file.infolist():
+        name = info.filename
+        parts = PurePosixPath(name.replace('\\', '/')).parts
+        if name.startswith(('/', '\\')) or (parts and ':' in parts[0]) or '..' in parts:
+            raise ValueError(f"Unsafe path in archive: {name!r}")
+        if stat.S_ISLNK(info.external_attr >> 16):
+            raise ValueError(f"Symbolic link in archive: {name!r}")
+        target = (base / name).resolve()
+        if base not in target.parents and target != base:
+            raise ValueError(f"Archive entry escapes destination: {name!r}")
+        if not info.is_dir() and target.exists():
+            raise ValueError(f"Archive would overwrite an existing file: {target}")
+        total += info.file_size
+        if total > MAX_EXTRACTED_BYTES:
+            raise ValueError("Archive expands to more than the allowed size")
 
 
 # Configure logging
@@ -92,7 +131,7 @@ class TestBenchSetup:
             project_name (str): Name of the project
         """
         try:
-            self.project_path = os.path.join(destination_path, project_name)
+            self.project_path = validate_project_name(destination_path, project_name)
             self.project_name = project_name
             
             # Create main project directory
@@ -164,6 +203,7 @@ class TestBenchSetup:
         
         logger.info(f"Extracting {description}...")
         with ZipFile(copied_file, 'r') as zip_file:
+            check_zip_members(zip_file, destination)
             zip_file.extractall(destination)
         
         logger.info(f"Extracted {description} successfully")
